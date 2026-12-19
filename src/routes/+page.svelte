@@ -51,11 +51,11 @@
    * @typedef {{ font_size?: number | null, theme?: Theme | null, font_family?: FontFamily | null, line_height?: number | null, text_align?: TextAlign | null, reader_mode?: ReaderMode | null } & Record<string, string | number | null | undefined>} Preferences
    * @typedef {{ preferences?: Preferences, last_opened?: string | null, books?: Record<string, BookRecord>, state_recovered?: boolean, state_writes_blocked?: boolean }} AppState
    * @typedef {{ filePath: string, chapterIndex: number, pageIndex: number, scrollTop: number | null, readerMode: ReaderMode, title: string, author: string }} ProgressSnapshot
-   * @typedef {{ chapter_index: number, chapter_title?: string | null, snippet: string }} SearchResult
+   * @typedef {{ chapter_index: number, chapter_title?: string | null, snippet: string, offset: number, end_offset: number }} SearchResult
    * @typedef {{ file_path: string, title: string, author: string, last_chapter: number, has_bookmarks?: boolean, has_quotes?: boolean }} HistoryEntry
    * @typedef {{ x: number, y: number, start: number, end: number, text: string }} SelectionPopup
    * @typedef {{ x: number, y: number, text: string }} HighlightContextMenu
-   * @typedef {{ text: string, kind: "search" | "quote" }} PendingTextCue
+   * @typedef {{ text: string, kind: "quote" } | { start: number, end: number, kind: "search" }} PendingTextCue
    * @typedef {"toc" | "bookmarks" | "settings" | "search" | "quotes" | "hotkeys" | "history"} Panel
    * @typedef {"book" | "bookmarks" | "quotes"} SearchMode
    * @typedef {"serif" | "sans" | "mono"} FontFamily
@@ -67,6 +67,8 @@
 
   const isMac = typeof navigator !== "undefined" && navigator.userAgent.includes("Mac");
   let loadSeq = 0;
+  /** @type {number | null} */
+  let activeBookRequestId = null;
 
   // ── Core reading state ──
   /** @type {Book | null} */
@@ -152,6 +154,7 @@
   /** @type {number | null} */
   let searchTimer = null;
   let searchRequestId = 0;
+  let searchNavigateRequestId = -1;
 
   // ── Highlights ──
   /** @type {Highlight[]} */
@@ -602,7 +605,9 @@
       // Capture the old reading position before potentially slow book parsing.
       if (book && !stateWritesBlocked) await persistSessionState();
       if (seq !== loadSeq) return;
-      const loadedBook = /** @type {Book} */ (await invoke("open_book", { path }));
+      const loadedBook = /** @type {Book} */ (await invoke("open_book", {
+        path, requestId: seq, visibleRequestId: activeBookRequestId,
+      }));
       if (seq !== loadSeq) return;
       // Reading stays interactive during parsing. Freeze only across the
       // final checkpoint and publication so no old-book input is lost.
@@ -612,6 +617,7 @@
       const record = /** @type {BookRecord | null} */ (await invoke("get_book_record", { filePath: path }));
       if (seq !== loadSeq) return;
 
+      activeBookRequestId = seq;
       pendingScrollProjection = false;
       resetBookChangeSearchState();
       pendingLastPageChapterIndex = null;
@@ -1120,6 +1126,7 @@
     if (searchTimer !== null) clearTimeout(searchTimer);
     searchTimer = null;
     searchRequestId++;
+    searchNavigateRequestId = -1;
   }
 
   function doSearch() {
@@ -1130,10 +1137,13 @@
       showResults = false;
       return;
     }
-    if (!searchQuery.trim()) { searchResults = []; showResults = false; return; }
+    searchResults = [];
+    showResults = false;
+    if (!searchQuery.trim()) return;
     const query = searchQuery.trim();
     const requestId = searchRequestId;
     searchTimer = setTimeout(() => {
+      searchTimer = null;
       runBookSearch(query, requestId);
     }, 200);
   }
@@ -1141,24 +1151,38 @@
   /**
    * @param {string} query
    * @param {number} requestId
-   * @param {boolean} [navigateAfter]
    */
-  async function runBookSearch(query, requestId, navigateAfter = false) {
-    const results = /** @type {SearchResult[]} */ (await invoke("search_book", { query }).catch(() => []));
-    if (requestId !== searchRequestId || searchMode !== "book" || searchQuery.trim() !== query) return;
+  async function runBookSearch(query, requestId) {
+    const visibleId = activeBookRequestId;
+    if (visibleId === null || !query) return;
+    const results = /** @type {SearchResult[]} */ (
+      await invoke("search_book", { query, requestId: visibleId }).catch(() => [])
+    );
+    if (
+      visibleId !== activeBookRequestId || requestId !== searchRequestId ||
+      searchMode !== "book" || searchQuery.trim() !== query
+    ) return;
     searchResults = results;
     showResults = true;
-    if (navigateAfter && results.length > 0) navigateToMatch(0);
+    if (searchNavigateRequestId === requestId) {
+      searchNavigateRequestId = -1;
+      if (results.length > 0) navigateToMatch(0);
+    }
   }
 
   /** @param {KeyboardEvent} e */
   function handleSearchKeydown(e) {
     if (e.key !== "Enter" || searchMode !== "book") return;
     e.preventDefault();
-    if (searchTimer) {
+    if (searchTimer !== null) {
       clearTimeout(searchTimer);
       searchTimer = null;
-      runBookSearch(searchQuery.trim(), searchRequestId, true);
+      searchNavigateRequestId = searchRequestId;
+      runBookSearch(searchQuery.trim(), searchRequestId);
+      return;
+    }
+    if (!searchResults.length) {
+      searchNavigateRequestId = searchRequestId;
       return;
     }
     navigateToMatch(currentMatchIndex >= 0 ? currentMatchIndex : 0);
@@ -1188,7 +1212,7 @@
 
   /** @param {Quote} qt */
   function goToQuoteFromSearch(qt) {
-    queueTextCue(qt.text, "quote");
+    queueTextCue({ text: qt.text, kind: "quote" });
     closePanel();
     setReadingPosition({ chapterIndex: qt.chapter_index, pageIndex: 0 }, { save: true });
   }
@@ -1199,10 +1223,11 @@
     const i = ((index % searchResults.length) + searchResults.length) % searchResults.length;
     currentMatchIndex = i;
     const result = searchResults[i];
-    const term = searchQuery.trim();
-    queueTextCue(term, "search");
+    queueTextCue({ start: result.offset, end: result.end_offset, kind: "search" });
     showResults = false;
-    setReadingPosition({ chapterIndex: result.chapter_index, pageIndex: 0 }, { save: true });
+    if (result.chapter_index !== currentChapterIndex) {
+      setReadingPosition({ chapterIndex: result.chapter_index, pageIndex: 0 }, { save: false });
+    }
   }
 
   function navigateToPreviousMatch() {
@@ -1215,12 +1240,9 @@
 
   // ── Highlights ──
 
-  /**
-   * @param {string} text
-   * @param {"search" | "quote"} kind
-   */
-  function queueTextCue(text, kind) {
-    pendingTextCue = { text, kind };
+  /** @param {PendingTextCue} cue */
+  function queueTextCue(cue) {
+    pendingTextCue = cue;
     searchTrigger++;
   }
 
@@ -1289,17 +1311,23 @@
   $effect(() => {
     void chapterHtml;
     void highlights;
-    void currentChapterIndex;
-    void searchTrigger;
+    const chapterAtStart = currentChapterIndex;
+    const cueVersion = searchTrigger;
     tick().then(async () => {
+      // Read/consume the pending cue only in the latest effect for this chapter.
+      if (chapterAtStart !== currentChapterIndex || cueVersion !== searchTrigger) return;
       applyHighlightsToDOM();
-      // pendingTextCue is read outside reactive tracking so it won't cause a re-run loop
       const cue = pendingTextCue;
       if (cue) {
         pendingTextCue = null;
+        const bookAtStart = activeBookRequestId;
         await waitForReaderSettled();
+        if (
+          bookAtStart !== activeBookRequestId || chapterAtStart !== currentChapterIndex ||
+          cueVersion !== searchTrigger
+        ) return;
         applyHighlightsToDOM();
-        flashTextCue(cue.text, cue.kind);
+        flashTextCue(cue);
       }
     });
   });
@@ -1385,32 +1413,37 @@
 
   /**
    * Find text, navigate to its page, and show a temporary cue.
-   * @param {string} query
-   * @param {"search" | "quote"} kind
+   * @param {PendingTextCue} cue
    */
-  async function flashTextCue(query, kind) {
-    if (!readerEl || !query) return;
-    unwrapMarks(readerEl, kind === "quote" ? "mark[data-quote]" : "mark[data-search]");
+  async function flashTextCue(cue) {
+    if (!readerEl) return;
+    unwrapMarks(readerEl, "mark[data-quote], mark[data-search]");
 
-    const range = findTextRange(readerEl, query);
+    const range = cue.kind === "search" ? cue : findTextRange(readerEl, cue.text);
     if (!range) return;
 
-    const marks = wrapTextRange(readerEl, range.start, range.end, () => createTemporaryCueMark(kind));
+    const marks = wrapTextRange(readerEl, range.start, range.end, () => createTemporaryCueMark(cue.kind));
     const firstMark = marks[0];
     if (!firstMark) return;
 
-    // Determine which page this mark is on (at currentPage=0, transform is translateY(0))
+    // Remove the current translation when locating a match on another page
+    // of the same chapter. The existing page can stay visible until this jump.
     if (!scrollMode && readingArea && pageStep > 0) {
-      const relTop = firstMark.getBoundingClientRect().top - readingArea.getBoundingClientRect().top;
+      const relTop = firstMark.getBoundingClientRect().top - readingArea.getBoundingClientRect().top + pageOffset;
       const targetPage = clampPage(Math.floor(relTop / pageStep), totalPages);
       setReadingPosition(
         { chapterIndex: currentChapterIndex, pageIndex: targetPage },
         { save: true, restore: false }
       );
     } else if (scrollMode) {
+      const bookAtStart = activeBookRequestId;
+      const chapterAtStart = currentChapterIndex;
       const scrollFinished = readingArea ? waitForScrollIdle(readingArea) : Promise.resolve();
       firstMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
       await scrollFinished;
+      if (bookAtStart === activeBookRequestId && chapterAtStart === currentChapterIndex) {
+        scheduleScrollSessionStateSave();
+      }
     }
 
     await tick();
@@ -1593,7 +1626,7 @@
 
   /** @param {Quote} q */
   function goToQuote(q) {
-    queueTextCue(q.text, "quote");
+    queueTextCue({ text: q.text, kind: "quote" });
     closePanel();
     setReadingPosition({ chapterIndex: q.chapter_index, pageIndex: 0 }, { save: true });
   }

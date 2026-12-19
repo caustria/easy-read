@@ -902,6 +902,8 @@ dependencies = [
  "base64 0.22.1",
  "chardetng",
  "encoding_rs",
+ "html5ever 0.29.1",
+ "kuchikiki",
  "percent-encoding",
  "pulldown-cmark",
  "roxmltree",

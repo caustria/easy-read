@@ -22,13 +22,16 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 zip = "2"
 roxmltree = "0.20"
 base64 = "0.22"
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 ammonia = "4.1.2"
+# Use the HTML tree parser already present via Tauri (matching parser versions).
+kuchikiki = "0.8.8-speedreader"
+html5ever = "0.29"
 chardetng = "0.1"
 encoding_rs = "0.8"
 percent-encoding = "2.3"

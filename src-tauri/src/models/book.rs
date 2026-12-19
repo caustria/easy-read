@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::sync::Arc;
 
 #[derive(Serialize)]
 pub struct BookMetadata {
@@ -14,10 +15,10 @@ pub struct Chapter {
     pub content: ChapterContent,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub enum ChapterContent {
-    Html(String),
-    PlainText(String),
+    Html(Arc<str>),
+    PlainText(Arc<str>),
 }
 
 #[derive(Serialize)]

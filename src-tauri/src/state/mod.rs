@@ -9,40 +9,8 @@ use std::sync::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// In-memory search index for the currently loaded book (not persisted)
-#[derive(Default)]
-pub struct BookIndex {
-    pub file_path: String,
-    pub chapters: Vec<ChapterText>,
-}
-
-#[derive(Clone)]
-pub struct ChapterText {
-    pub index: usize,
-    pub title: Option<String>,
-    pub plain_text: String,
-}
-
 pub fn recover_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Strip HTML tags from a string, returning plain text.
-pub fn strip_html(html: &str) -> String {
-    let mut result = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                result.push(' ');
-            }
-            _ if !in_tag => result.push(c),
-            _ => {}
-        }
-    }
-    result
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]

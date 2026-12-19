@@ -112,7 +112,7 @@ pub fn run() {
         .setup(|app| {
             let data_dir = resolve_data_dir(app.handle());
             app.manage(state::StateStore::load(data_dir));
-            app.manage(std::sync::Mutex::new(state::BookIndex::default()));
+            app.manage(std::sync::Mutex::new(commands::search::BookIndex::default()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

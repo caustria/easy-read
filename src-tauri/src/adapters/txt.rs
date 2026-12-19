@@ -77,6 +77,13 @@ fn normalize_content(mut content: String) -> String {
 }
 
 fn parse_txt(content: &str) -> Vec<Chapter> {
+    let normalized;
+    let content = if content.contains('\0') {
+        normalized = content.replace('\0', "");
+        normalized.as_str()
+    } else {
+        content
+    };
     let parts: Vec<&str> = content
         .split("\n\n\n")
         .flat_map(|s| s.split("\n---\n"))
@@ -88,7 +95,7 @@ fn parse_txt(content: &str) -> Vec<Chapter> {
         return vec![Chapter {
             index: 0,
             title: None,
-            content: ChapterContent::PlainText(String::new()),
+            content: ChapterContent::PlainText("".into()),
         }];
     }
 
@@ -98,7 +105,7 @@ fn parse_txt(content: &str) -> Vec<Chapter> {
         .map(|(i, seg)| Chapter {
             index: i,
             title: None,
-            content: ChapterContent::PlainText(seg.to_string()),
+            content: ChapterContent::PlainText((*seg).into()),
         })
         .collect()
 }
@@ -112,7 +119,7 @@ fn parse_md(content: &str) -> Vec<Chapter> {
     vec![Chapter {
         index: 0,
         title: None,
-        content: ChapterContent::Html(sanitized_html),
+        content: ChapterContent::Html(sanitized_html.into()),
     }]
 }
 
@@ -129,15 +136,15 @@ mod tests {
         assert_eq!(chapters.len(), 3);
         assert!(matches!(
             &chapters[0].content,
-            ChapterContent::PlainText(text) if text == "First"
+            ChapterContent::PlainText(text) if text.as_ref() == "First"
         ));
         assert!(matches!(
             &chapters[1].content,
-            ChapterContent::PlainText(text) if text == "Second"
+            ChapterContent::PlainText(text) if text.as_ref() == "Second"
         ));
         assert!(matches!(
             &chapters[2].content,
-            ChapterContent::PlainText(text) if text == "Third"
+            ChapterContent::PlainText(text) if text.as_ref() == "Third"
         ));
     }
 
@@ -155,15 +162,15 @@ mod tests {
         assert_eq!(chapters.len(), 3);
         assert!(matches!(
             &chapters[0].content,
-            ChapterContent::PlainText(text) if text == "First"
+            ChapterContent::PlainText(text) if text.as_ref() == "First"
         ));
         assert!(matches!(
             &chapters[1].content,
-            ChapterContent::PlainText(text) if text == "Second"
+            ChapterContent::PlainText(text) if text.as_ref() == "Second"
         ));
         assert!(matches!(
             &chapters[2].content,
-            ChapterContent::PlainText(text) if text == "Third"
+            ChapterContent::PlainText(text) if text.as_ref() == "Third"
         ));
     }
 }

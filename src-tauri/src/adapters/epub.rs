@@ -441,7 +441,7 @@ impl BookAdapter for EpubAdapter {
 
         // Build chapters
         let mut chapters: Vec<Chapter> = Vec::new();
-        for (index, item_path) in spine_paths.iter().enumerate() {
+        for item_path in &spine_paths {
             let html_bytes = match get_resource(&resources, item_path) {
                 Some(b) => b,
                 None => continue,
@@ -451,6 +451,7 @@ impl BookAdapter for EpubAdapter {
                 Err(_) => continue,
             };
 
+            let index = chapters.len();
             let html_with_images = inline_images(html_str, item_path, &resources);
             let sanitized_html = crate::sanitize::sanitize_book_html(&html_with_images);
 
@@ -484,7 +485,7 @@ impl BookAdapter for EpubAdapter {
             chapters.push(Chapter {
                 index,
                 title: chapter_title,
-                content: ChapterContent::Html(sanitized_html),
+                content: ChapterContent::Html(sanitized_html.into()),
             });
         }
 
@@ -601,6 +602,43 @@ mod tests {
         assert!(matches!(
             &book.chapters[0].content,
             ChapterContent::Html(html) if html.contains("data:image/png;base64,")
+        ));
+    }
+
+    #[test]
+    fn chapter_indices_follow_readable_spine_without_gaps() {
+        let container = br#"<container><rootfiles>
+            <rootfile full-path="OPS/package.opf"/>
+            </rootfiles></container>"#;
+        let opf = br#"<package><manifest>
+            <item id="missing" href="missing.xhtml"/>
+            <item id="first" href="first.xhtml"/>
+            <item id="unreadable" href="unreadable.xhtml"/>
+            <item id="second" href="second.xhtml"/>
+            </manifest><spine>
+            <itemref idref="missing"/>
+            <itemref idref="first"/>
+            <itemref idref="unreadable"/>
+            <itemref idref="second"/>
+            </spine></package>"#;
+        let path = write_test_epub(&[
+            ("META-INF/container.xml", container),
+            ("OPS/package.opf", opf),
+            ("OPS/first.xhtml", b"<p>First readable</p>"),
+            ("OPS/unreadable.xhtml", &[0xff]),
+            ("OPS/second.xhtml", b"<p>Second readable</p>"),
+        ]);
+
+        let book = EpubAdapter::parse(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(book.chapters.len(), 2);
+        for (index, chapter) in book.chapters.iter().enumerate() {
+            assert_eq!(chapter.index, index);
+            assert_eq!(chapter.title, Some(format!("Chapter {}", index + 1)));
+        }
+        assert!(matches!(
+            &book.chapters[1].content,
+            ChapterContent::Html(html) if html.contains("Second readable")
         ));
     }
 
