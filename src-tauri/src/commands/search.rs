@@ -39,12 +39,19 @@ impl BookIndex {
         }
         self.latest_request = request_id;
 
-        if let Some(candidate) = self.candidate.take() {
-            if Some(candidate.request_id) == visible_request_id {
-                self.visible = Some(candidate);
-            }
+        if let Some(request_id) = visible_request_id {
+            self.confirm_visible(request_id);
         }
+        self.candidate = None;
         true
+    }
+
+    /// Release the previous visible book only when the frontend confirms this
+    /// exact staged generation. Late confirmations cannot consume newer work.
+    fn confirm_visible(&mut self, request_id: u32) {
+        if self.candidate.as_ref().map(|entry| entry.request_id) == Some(request_id) {
+            self.visible = self.candidate.take();
+        }
     }
 
     pub fn stage(&mut self, request_id: u32, book: &Book) -> bool {
@@ -162,6 +169,11 @@ fn extract_search_text(html: &str) -> (String, Vec<usize>) {
         }
     }
     (text, boundaries)
+}
+
+#[tauri::command]
+pub async fn confirm_visible_book(book_index: tauri::State<'_, Mutex<BookIndex>>, request_id: u32) {
+    crate::state::recover_lock(book_index.inner()).confirm_visible(request_id);
 }
 
 #[tauri::command]
@@ -417,5 +429,56 @@ mod tests {
         assert!(index.begin_open(5, Some(1)));
         assert!(index.chapters(1).is_some());
         assert!(index.chapters(4).is_none());
+    }
+
+    #[test]
+    fn exact_display_confirmation_releases_old_index_not_newer_candidate() {
+        let mut index = BookIndex::default();
+        assert!(index.begin_open(1, None));
+        assert!(index.stage(1, &test_book("A")));
+        index.confirm_visible(1);
+        let old = Arc::downgrade(&index.chapters(1).unwrap());
+
+        assert!(index.begin_open(2, Some(1)));
+        assert!(index.stage(2, &test_book("B")));
+        index.confirm_visible(1);
+        assert!(index.chapters(1).is_some());
+        assert!(index.chapters(2).is_some());
+
+        index.confirm_visible(2);
+        assert!(index.chapters(1).is_none());
+        assert!(old.upgrade().is_none());
+        assert!(index.chapters(2).is_some());
+
+        assert!(index.begin_open(3, Some(2)));
+        assert!(index.stage(3, &test_book("C")));
+        index.confirm_visible(2);
+        assert!(index.chapters(3).is_some());
+        assert!(index.chapters(2).is_some());
+        index.confirm_visible(3);
+        assert!(index.chapters(2).is_none());
+        assert!(index.chapters(3).is_some());
+    }
+
+    #[test]
+    fn opening_again_before_display_confirmation_keeps_book_on_screen() {
+        let mut index = BookIndex::default();
+        assert!(index.begin_open(1, None));
+        assert!(index.stage(1, &test_book("A")));
+        index.confirm_visible(1);
+
+        assert!(index.begin_open(2, Some(1)));
+        assert!(index.stage(2, &test_book("B")));
+        // C starts before the acknowledgement for the already displayed B arrives.
+        assert!(index.begin_open(3, Some(2)));
+        index.confirm_visible(2);
+        assert!(index.chapters(1).is_none());
+        assert!(index.chapters(2).is_some());
+        // C fails and never stages. Its late/invalid acknowledgement cannot
+        // replace B, whose index is also available to a following open.
+        index.confirm_visible(3);
+        assert!(index.chapters(2).is_some());
+        assert!(index.begin_open(4, Some(2)));
+        assert!(index.chapters(2).is_some());
     }
 }
