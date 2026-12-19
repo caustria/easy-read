@@ -154,7 +154,7 @@ No database. No cloud sync. No telemetry. Just a file you can read in a text edi
 
 ## Downloads
 
-There is no GitHub Releases download for the current code. The Windows 0.1.0 files in the repository are legacy builds. Build from source below for the current code.
+Get the current Windows x64 installer or portable EXE from [GitHub Releases](https://github.com/caustria/easy-read/releases/latest). The older 0.1.0 files checked into the repository are legacy builds. For Linux and macOS, build from source below.
 
 ## Building from Source
 

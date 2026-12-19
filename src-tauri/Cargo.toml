@@ -1,6 +1,6 @@
 [package]
 name = "easy-read"
-version = "0.1.0"
+version = "0.1.1"
 description = "Easy Read — a portable desktop e-reader"
 authors = ["you"]
 edition = "2021"
