@@ -4,7 +4,7 @@
   import { onMount, onDestroy, tick } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { confirm } from "@tauri-apps/plugin-dialog";
-  import { createCheckpointWriter, createWriteQueue } from "$lib/persistence.js";
+  import { createBookLoadGate, createCheckpointWriter, createWriteQueue, prepareBookSwitch } from "$lib/persistence.js";
   import {
     calculateOverallProgress as calculateProgressPercent,
     calculatePageCount,
@@ -66,7 +66,7 @@
    */
 
   const isMac = typeof navigator !== "undefined" && navigator.userAgent.includes("Mac");
-  let loadSeq = 0;
+  const bookLoadGate = createBookLoadGate();
   /** @type {number | null} */
   let activeBookRequestId = null;
 
@@ -119,6 +119,7 @@
   let savedPreferences = {};
   /** @type {Map<string, string>} */
   const pendingPreferences = new Map();
+  const touchedPreferences = new Set();
   const writeQueue = createWriteQueue();
   const writeCheckpoint = createCheckpointWriter(
     writeQueue,
@@ -237,7 +238,7 @@
       event.preventDefault();
       if (isClosing) return;
       isClosing = true;
-      ++loadSeq;
+      bookLoadGate.begin();
       try {
         try {
           await persistSessionState();
@@ -270,22 +271,17 @@
         showErrorToast("Your saved reading state was corrupt, so Easy Read started fresh and kept a backup beside state.json.");
       }
       const prefs = state.preferences ?? {};
-      if (prefs.font_size)   fontSize   = prefs.font_size;
-      if (prefs.theme)       theme      = prefs.theme;
-      if (prefs.font_family) fontFamily = prefs.font_family;
-      if (prefs.line_height) lineHeight = prefs.line_height;
-      if (prefs.text_align)  textAlign  = prefs.text_align;
-      scrollMode = prefs.reader_mode === "scroll";
-      savedPreferences = {
-        font_size: prefs.font_size ?? null,
-        theme: prefs.theme ?? null,
-        font_family: prefs.font_family ?? null,
-        line_height: prefs.line_height ?? null,
-        text_align: prefs.text_align ?? null,
-        reader_mode: prefs.reader_mode ?? null,
-      };
+      if (prefs.font_size && !touchedPreferences.has("font_size")) fontSize = prefs.font_size;
+      if (prefs.theme && !touchedPreferences.has("theme")) theme = prefs.theme;
+      if (prefs.font_family && !touchedPreferences.has("font_family")) fontFamily = prefs.font_family;
+      if (prefs.line_height && !touchedPreferences.has("line_height")) lineHeight = prefs.line_height;
+      if (prefs.text_align && !touchedPreferences.has("text_align")) textAlign = prefs.text_align;
+      if (!touchedPreferences.has("reader_mode")) scrollMode = prefs.reader_mode === "scroll";
+      for (const key of ["font_size", "theme", "font_family", "line_height", "text_align", "reader_mode"]) {
+        if (!touchedPreferences.has(key)) savedPreferences[key] = prefs[key] ?? null;
+      }
 
-      if (state.last_opened && loadSeq === 0 && !isClosing) {
+      if (state.last_opened && bookLoadGate.canAutoResume() && !isClosing) {
         await loadBook(state.last_opened, true);
       }
     } catch (err) {
@@ -599,23 +595,23 @@
    */
   async function loadBook(path, silent = false) {
     if (isClosing) return;
-    const seq = ++loadSeq;
+    const seq = bookLoadGate.begin();
     if (!silent) clearErrorToast();
     try {
       // Capture the old reading position before potentially slow book parsing.
-      if (book && !stateWritesBlocked) await persistSessionState();
-      if (seq !== loadSeq) return;
+      const firstSave = await settleOutgoingBook(seq);
+      if (firstSave === "cancel" || !bookLoadGate.isCurrent(seq)) return;
       const loadedBook = /** @type {Book} */ (await invoke("open_book", {
         path, requestId: seq, visibleRequestId: activeBookRequestId,
       }));
-      if (seq !== loadSeq) return;
+      if (!bookLoadGate.isCurrent(seq)) return;
       // Reading stays interactive during parsing. Freeze only across the
       // final checkpoint and publication so no old-book input is lost.
       switchingSeq = seq;
-      if (book && !stateWritesBlocked) await persistSessionState();
-      if (seq !== loadSeq) return;
+      const finalSave = await settleOutgoingBook(seq, firstSave === "discard");
+      if (finalSave === "cancel" || !bookLoadGate.isCurrent(seq)) return;
       const record = /** @type {BookRecord | null} */ (await invoke("get_book_record", { filePath: path }));
-      if (seq !== loadSeq) return;
+      if (!bookLoadGate.isCurrent(seq)) return;
 
       activeBookRequestId = seq;
       pendingScrollProjection = false;
@@ -638,7 +634,7 @@
       switchingSeq = 0;
       if (!stateWritesBlocked) await persistSessionState().catch(reportCheckpointError);
     } catch (err) {
-      if (seq !== loadSeq) return;
+      if (!bookLoadGate.isCurrent(seq)) return;
       // A removable book can be temporarily missing. Keep its resume location
       // and leave an already open book on screen.
       showErrorToast(silent
@@ -647,6 +643,23 @@
     } finally {
       if (switchingSeq === seq) switchingSeq = 0;
     }
+  }
+
+  /** @param {number} seq @param {boolean} [alreadyApproved] */
+  async function settleOutgoingBook(seq, alreadyApproved = false) {
+    if (!book || stateWritesBlocked) return "saved";
+    return prepareBookSwitch(
+      persistSessionState,
+      async (error) => {
+        reportCheckpointError(error);
+        return confirm(
+          "Easy Read couldn't save your position in the current book. Keep reading to retry later, or switch books without saving that position.",
+          { kind: "warning", okLabel: "Switch anyway", cancelLabel: "Keep reading" },
+        );
+      },
+      () => !isClosing && bookLoadGate.isCurrent(seq),
+      alreadyApproved,
+    );
   }
 
   async function openFilePicker() {

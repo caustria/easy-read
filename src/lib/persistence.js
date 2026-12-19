@@ -32,3 +32,32 @@ export function createCheckpointWriter(queue, write) {
     confirmed = checkpoint;
   });
 }
+
+export function createBookLoadGate() {
+  let version = 0;
+  return {
+    begin() { return ++version; },
+    /** @param {number} request */
+    isCurrent(request) { return request === version; },
+    canAutoResume() { return version === 0; },
+  };
+}
+
+/**
+ * @param {() => Promise<void>} persist
+ * @param {(error: unknown) => Promise<boolean>} confirmDiscard
+ * @param {() => boolean} stillCurrent
+ * @param {boolean} [alreadyApproved]
+ * @returns {Promise<"saved" | "discard" | "cancel">}
+ */
+export async function prepareBookSwitch(persist, confirmDiscard, stillCurrent, alreadyApproved = false) {
+  try {
+    await persist();
+    return stillCurrent() ? "saved" : "cancel";
+  } catch (err) {
+    if (!stillCurrent()) return "cancel";
+    if (alreadyApproved) return "discard";
+    const confirmed = await confirmDiscard(err);
+    return confirmed && stillCurrent() ? "discard" : "cancel";
+  }
+}

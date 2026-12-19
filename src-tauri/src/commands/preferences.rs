@@ -11,7 +11,7 @@ pub struct GetStateResponse {
 #[tauri::command]
 pub fn get_state(state: tauri::State<'_, StateStore>) -> GetStateResponse {
     GetStateResponse {
-        state: state.read().clone(),
+        state: (*state.read()).clone(),
         state_recovered: state.state_recovered,
         state_writes_blocked: state.writes_blocked,
     }

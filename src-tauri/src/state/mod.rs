@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Mutex, MutexGuard, PoisonError,
+    Arc, Mutex, MutexGuard, PoisonError,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,7 +21,8 @@ pub struct AppState {
 }
 
 pub struct StateStore {
-    state: Mutex<AppState>,
+    state: Mutex<Arc<AppState>>,
+    writer: Mutex<()>,
     data_dir: PathBuf,
     pub state_recovered: bool,
     pub writes_blocked: bool,
@@ -137,33 +138,34 @@ impl StateStore {
             }
         };
         Self {
-            state: Mutex::new(state),
+            state: Mutex::new(Arc::new(state)),
+            writer: Mutex::new(()),
             data_dir,
             state_recovered,
             writes_blocked,
         }
     }
 
-    pub fn read(&self) -> MutexGuard<'_, AppState> {
-        recover_lock(&self.state)
+    pub fn read(&self) -> Arc<AppState> {
+        Arc::clone(&recover_lock(&self.state))
     }
 
     /// Publish a mutation to memory only after the on-disk replacement succeeds.
-    /// Keeping both operations under the same lock ensures later writers cannot
-    /// overtake earlier writes or inherit a change that never reached disk.
+    /// Writers take turns; readers retain the last committed snapshot without
+    /// waiting for serialization, fsync, or replacement.
     pub fn update<T>(
         &self,
         change: impl FnOnce(&mut AppState) -> Result<(T, bool), String>,
     ) -> Result<T, String> {
-        let mut current = self.read();
-        let mut staged = current.clone();
+        let _writer = recover_lock(&self.writer);
+        let mut staged = (*self.read()).clone();
         let (result, changed) = change(&mut staged)?;
         if changed {
             if self.writes_blocked {
                 return Err("Saved state could not be opened or backed up. Easy Read is protecting the original file; fix its access and restart to enable saving.".into());
             }
             save_state(&self.data_dir, &staged)?;
-            *current = staged;
+            *recover_lock(&self.state) = Arc::new(staged);
         }
         Ok(result)
     }
@@ -380,6 +382,43 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(backup.path()).unwrap(), original);
         assert!(!StateStore::load(dir.0.clone()).state_recovered);
+    }
+
+    #[test]
+    fn readers_see_the_committed_snapshot_without_waiting_for_a_writer() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = TestDir::new();
+        let store = Arc::new(StateStore::load(dir.0.clone()));
+        let (editing, wait_editing) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let writer_store = store.clone();
+        let writer = thread::spawn(move || {
+            writer_store
+                .update(|state| {
+                    state.last_opened = Some("new-book.epub".into());
+                    editing.send(()).unwrap();
+                    wait_release.recv().unwrap();
+                    Ok(((), true))
+                })
+                .unwrap();
+        });
+        wait_editing.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let (snapshot, wait_snapshot) = mpsc::channel();
+        let reader_store = store.clone();
+        let reader = thread::spawn(move || {
+            snapshot
+                .send(reader_store.read().last_opened.clone())
+                .unwrap();
+        });
+        let observed = wait_snapshot.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        reader.join().unwrap();
+
+        assert_eq!(observed.unwrap(), None);
+        assert_eq!(store.read().last_opened.as_deref(), Some("new-book.epub"));
     }
 
     #[test]

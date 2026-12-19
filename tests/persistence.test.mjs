@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createCheckpointWriter, createWriteQueue } from "../src/lib/persistence.js";
+import { createBookLoadGate, createCheckpointWriter, createWriteQueue, prepareBookSwitch } from "../src/lib/persistence.js";
 
 function deferred() {
   let resolve;
@@ -57,4 +57,38 @@ test("drain waits on outstanding edits after another write fails", async () => {
   await pendingEdit;
   await closing;
   assert.equal(drained, true);
+});
+
+test("a late startup state result cannot replace an explicitly opened book", async () => {
+  const gate = createBookLoadGate();
+  const startup = deferred();
+  const resume = startup.promise.then(previous => gate.canAutoResume() ? previous : null);
+  const explicit = gate.begin();
+  startup.resolve("previous-book.epub");
+  assert.equal(await resume, null);
+  assert.equal(gate.isCurrent(explicit), true);
+});
+
+test("failed outgoing save can keep reading or switch after explicit consent", async () => {
+  const fail = async () => { throw new Error("portable drive disconnected"); };
+  assert.equal(await prepareBookSwitch(fail, async () => false, () => true), "cancel");
+  assert.equal(await prepareBookSwitch(fail, async () => true, () => true), "discard");
+  assert.equal(await prepareBookSwitch(fail, async () => {
+    assert.fail("do not ask twice for the same switch");
+  }, () => true, true), "discard");
+});
+
+test("a newer open supersedes an earlier unanswered switch confirmation", async () => {
+  const gate = createBookLoadGate();
+  const first = gate.begin();
+  const confirm = deferred();
+  const showing = deferred();
+  const switchBook = prepareBookSwitch(async () => { throw new Error("no disk"); }, () => {
+    showing.resolve();
+    return confirm.promise;
+  }, () => gate.isCurrent(first));
+  await showing.promise;
+  gate.begin();
+  confirm.resolve(true);
+  assert.equal(await switchBook, "cancel");
 });
