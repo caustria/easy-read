@@ -172,8 +172,12 @@ fn extract_search_text(html: &str) -> (String, Vec<usize>) {
 }
 
 #[tauri::command]
-pub async fn confirm_visible_book(book_index: tauri::State<'_, Mutex<BookIndex>>, request_id: u32) {
+pub async fn confirm_visible_book(
+    book_index: tauri::State<'_, Mutex<BookIndex>>,
+    request_id: u32,
+) -> Result<(), String> {
     crate::state::recover_lock(book_index.inner()).confirm_visible(request_id);
+    Ok(())
 }
 
 #[tauri::command]
