@@ -3,6 +3,8 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy, tick } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { confirm } from "@tauri-apps/plugin-dialog";
+  import { createCheckpointWriter, createWriteQueue } from "$lib/persistence.js";
   import {
     calculateOverallProgress as calculateProgressPercent,
     calculatePageCount,
@@ -47,8 +49,8 @@
    * @typedef {{ id: string, chapter_index: number, text: string, note?: string | null }} Quote
    * @typedef {{ last_chapter: number, last_page: number, last_scroll_top?: number | null, title: string, author: string, bookmarks?: Bookmark[], highlights?: Highlight[], quotes?: Quote[] }} BookRecord
    * @typedef {{ font_size?: number | null, theme?: Theme | null, font_family?: FontFamily | null, line_height?: number | null, text_align?: TextAlign | null, reader_mode?: ReaderMode | null } & Record<string, string | number | null | undefined>} Preferences
-   * @typedef {{ preferences?: Preferences, last_opened?: string | null, books?: Record<string, BookRecord>, state_recovered?: boolean }} AppState
-   * @typedef {{ filePath: string, chapterIndex: number, pageIndex: number, title: string, author: string }} ProgressSnapshot
+   * @typedef {{ preferences?: Preferences, last_opened?: string | null, books?: Record<string, BookRecord>, state_recovered?: boolean, state_writes_blocked?: boolean }} AppState
+   * @typedef {{ filePath: string, chapterIndex: number, pageIndex: number, scrollTop: number | null, readerMode: ReaderMode, title: string, author: string }} ProgressSnapshot
    * @typedef {{ chapter_index: number, chapter_title?: string | null, snippet: string }} SearchResult
    * @typedef {{ file_path: string, title: string, author: string, last_chapter: number, has_bookmarks?: boolean, has_quotes?: boolean }} HistoryEntry
    * @typedef {{ x: number, y: number, start: number, end: number, text: string }} SelectionPopup
@@ -108,12 +110,20 @@
   let pendingProgressSave = false;
   /** @type {number | null} */
   let pendingLastPageChapterIndex = null;
-  /** @type {ProgressSnapshot | null} */
-  let lastSavedProgress = null;
   /** @type {number | null} */
   let pendingScrollTopRestore = null;
+  let pendingScrollProjection = false;
   /** @type {Record<string, string | number | null | undefined>} */
   let savedPreferences = {};
+  /** @type {Map<string, string>} */
+  const pendingPreferences = new Map();
+  const writeQueue = createWriteQueue();
+  const writeCheckpoint = createCheckpointWriter(
+    writeQueue,
+    /** @param {ProgressSnapshot} checkpoint */
+    (checkpoint) => invoke("save_session_state", checkpoint),
+  );
+  let stateWritesBlocked = false;
   let layoutSettling = false;
   let scrubbing = $state(false);
   let wheelDeltaAccumulator = 0;
@@ -124,8 +134,6 @@
   // ── Bookmarks & app state ──
   /** @type {Bookmark[]} */
   let bookmarks = $state([]);
-  /** @type {AppState | null} */
-  let appState = $state(null);
   let error = $state("");
   /** @type {number | null} */
   let errorToastTimer = null;
@@ -199,7 +207,8 @@
 
   /** @type {Unlisten[]} */
   let unlistens = [];
-  let isClosing = false;
+  let isClosing = $state(false);
+  let switchingSeq = $state(0);
 
   onMount(async () => {
     const supported = new Set(['.epub', '.txt', '.md']);
@@ -225,16 +234,36 @@
       event.preventDefault();
       if (isClosing) return;
       isClosing = true;
-      await Promise.race([persistSessionState(), delay(750)]);
-      await appWindow.destroy();
+      ++loadSeq;
+      try {
+        try {
+          await persistSessionState();
+          await flushPreferenceWrites();
+        } catch (err) {
+          await writeQueue.drain();
+          showErrorToast(errorMessage(err, "Could not save reading progress or preferences."));
+          const discard = await confirm(
+            "Easy Read couldn't save your latest reading progress or preferences. Keep the window open to retry, or close without those changes.",
+            { kind: "warning", okLabel: "Close anyway", cancelLabel: "Keep open" },
+          );
+          if (!discard) return;
+        }
+        await appWindow.destroy();
+      } catch (err) {
+        showErrorToast(errorMessage(err, "Could not close Easy Read."));
+      } finally {
+        isClosing = false;
+      }
     });
     unlistens = [ul1, ul2, ul3, closeUnlisten];
     document.addEventListener("keydown", handleKeydown);
 
     try {
       const state = /** @type {AppState} */ (await invoke("get_state"));
-      appState = state;
-      if (state.state_recovered) {
+      stateWritesBlocked = state.state_writes_blocked === true;
+      if (stateWritesBlocked) {
+        showErrorToast("Easy Read could not read or back up state.json. The original file was left alone, and saving is disabled until you fix access and restart.");
+      } else if (state.state_recovered) {
         showErrorToast("Your saved reading state was corrupt, so Easy Read started fresh and kept a backup beside state.json.");
       }
       const prefs = state.preferences ?? {};
@@ -253,9 +282,8 @@
         reader_mode: prefs.reader_mode ?? null,
       };
 
-      if (state.last_opened) {
+      if (state.last_opened && loadSeq === 0 && !isClosing) {
         await loadBook(state.last_opened, true);
-        if (!book) await invoke("clear_last_opened").catch(() => {});
       }
     } catch (err) {
       showErrorToast(errorMessage(err, "Could not load saved reading state."));
@@ -467,6 +495,7 @@
     if (saveProgressTimer !== null) {
       clearTimeout(saveProgressTimer);
       saveProgressTimer = null;
+      pendingProgressSave = true;
     }
     if (layoutSettlingTimer !== null) clearTimeout(layoutSettlingTimer);
     layoutSettlingTimer = setTimeout(() => finishLayoutSettling(version), releaseDelay);
@@ -517,7 +546,10 @@
     const changed = chapterIndex !== currentChapterIndex || pageIndex !== currentPage;
     currentChapterIndex = chapterIndex;
     currentPage = pageIndex;
-    if (!scrollMode || (options.restore ?? true)) tick().then(scrollToCurrentPage);
+    if (!scrollMode || (options.restore ?? true)) {
+      if (scrollMode && changed && pendingScrollTopRestore === null) pendingScrollProjection = true;
+      tick().then(scrollToCurrentPage);
+    }
     if (options.save) requestProgressSave(true);
     return changed;
   }
@@ -548,7 +580,9 @@
         chapterIndex: currentChapterIndex,
         pageIndex: shouldLandOnLastPage ? pages - 1 : currentPage,
       },
-      { save: false, restore: true }
+      // Resizing/reflow must not snap an already restored scroll position
+      // back to the nearest virtual page.
+      { save: false, restore: !scrollMode || shouldLandOnLastPage || pendingScrollTopRestore !== null }
     );
     if (changed || shouldLandOnLastPage) pendingProgressSave = true;
     tick().then(() => {
@@ -561,53 +595,51 @@
    * @param {boolean} [silent]
    */
   async function loadBook(path, silent = false) {
+    if (isClosing) return;
     const seq = ++loadSeq;
     if (!silent) clearErrorToast();
-    resetBookChangeSearchState();
-    pendingLastPageChapterIndex = null;
     try {
-      const state = /** @type {AppState} */ (await invoke("get_state"));
+      // Capture the old reading position before potentially slow book parsing.
+      if (book && !stateWritesBlocked) await persistSessionState();
       if (seq !== loadSeq) return;
       const loadedBook = /** @type {Book} */ (await invoke("open_book", { path }));
       if (seq !== loadSeq) return;
-      const record = state.books?.[path];
-      if (record) {
-        const chapterIndex = clampIndex(record.last_chapter, loadedBook.chapters.length);
-        const pageIndex = clampNonNegativeInteger(record.last_page);
-        appState = state;
-        book = loadedBook;
-        currentBookPath = path;
-        pendingScrollTopRestore = scrollMode && Number.isFinite(record.last_scroll_top)
-          ? Math.max(0, Number(record.last_scroll_top))
-          : null;
-        setReadingPosition({ chapterIndex, pageIndex }, { save: false, restore: false, pendingLayout: true });
-        lastSavedProgress = progressSnapshot(path, chapterIndex, pageIndex, record.title, record.author);
-        bookmarks = record.bookmarks ?? [];
-        highlights = record.highlights ?? [];
-        quotes = record.quotes ?? [];
-      } else {
-        await invoke("update_progress", {
-          filePath: path, chapterIndex: 0, pageIndex: 0,
-          title: loadedBook.metadata.title, author: loadedBook.metadata.author,
-        });
-        if (seq !== loadSeq) return;
-        appState = state;
-        book = loadedBook;
-        currentBookPath = path;
-        pendingScrollTopRestore = null;
-        setReadingPosition({ chapterIndex: 0, pageIndex: 0 }, { save: false, restore: false });
-        bookmarks = [];
-        highlights = [];
-        quotes = [];
-        lastSavedProgress = progressSnapshot(path, 0, 0, loadedBook.metadata.title, loadedBook.metadata.author);
-      }
-    } catch (e) {
+      // Reading stays interactive during parsing. Freeze only across the
+      // final checkpoint and publication so no old-book input is lost.
+      switchingSeq = seq;
+      if (book && !stateWritesBlocked) await persistSessionState();
       if (seq !== loadSeq) return;
-      if (!silent) showErrorToast(errorMessage(e, "Could not open the book."));
-      book = null;
-      currentBookPath = null;
-      lastSavedProgress = null;
-      pendingScrollTopRestore = null;
+      const record = /** @type {BookRecord | null} */ (await invoke("get_book_record", { filePath: path }));
+      if (seq !== loadSeq) return;
+
+      pendingScrollProjection = false;
+      resetBookChangeSearchState();
+      pendingLastPageChapterIndex = null;
+      const chapterIndex = clampIndex(record?.last_chapter ?? 0, loadedBook.chapters.length);
+      const pageIndex = clampNonNegativeInteger(record?.last_page ?? 0);
+      book = loadedBook;
+      currentBookPath = path;
+      pendingScrollTopRestore = scrollMode
+        ? Math.max(0, Number(record?.last_scroll_top) || 0)
+        : null;
+      setReadingPosition({ chapterIndex, pageIndex }, { save: false, restore: false, pendingLayout: true });
+      bookmarks = record?.bookmarks ?? [];
+      highlights = record?.highlights ?? [];
+      quotes = record?.quotes ?? [];
+
+      // A book can still be read if storage fails. Keep its state eligible for
+      // retry rather than treating a failed first save as a book-open failure.
+      switchingSeq = 0;
+      if (!stateWritesBlocked) await persistSessionState().catch(reportCheckpointError);
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      // A removable book can be temporarily missing. Keep its resume location
+      // and leave an already open book on screen.
+      showErrorToast(silent
+        ? "Could not reopen the last book. Its saved position was kept."
+        : errorMessage(err, "Could not open the book."));
+    } finally {
+      if (switchingSeq === seq) switchingSeq = 0;
     }
   }
 
@@ -620,53 +652,37 @@
     }
   }
 
-  /**
-   * @param {string} filePath
-   * @param {number} chapterIndex
-   * @param {number} pageIndex
-   * @param {string} title
-   * @param {string} author
-   * @returns {ProgressSnapshot}
-   */
-  function progressSnapshot(filePath, chapterIndex, pageIndex, title, author) {
-    return { filePath, chapterIndex, pageIndex, title, author };
+  /** @returns {ProgressSnapshot | null} */
+  function captureCheckpoint() {
+    if (!book || !currentBookPath) return null;
+    return {
+      filePath: currentBookPath,
+      chapterIndex: currentChapterIndex,
+      pageIndex: currentPage,
+      // During restoration, the DOM can still contain the previous book's
+      // scroll offset. The pending target belongs to the snapshot's book.
+      scrollTop: scrollMode
+        ? pendingScrollTopRestore ?? (pendingScrollProjection ? pageOffset : readingArea?.scrollTop ?? null)
+        : null,
+      readerMode: scrollMode ? "scroll" : "paginated",
+      title: book.metadata.title,
+      author: book.metadata.author,
+    };
   }
 
-  /**
-   * @param {ProgressSnapshot | null} a
-   * @param {ProgressSnapshot | null} b
-   */
-  function progressMatches(a, b) {
-    return a && b
-      && a.filePath === b.filePath
-      && a.chapterIndex === b.chapterIndex
-      && a.pageIndex === b.pageIndex
-      && a.title === b.title
-      && a.author === b.author;
+  /** @param {unknown} err */
+  function reportCheckpointError(err) {
+    showErrorToast(errorMessage(err, "Could not save reading progress."));
   }
 
   function saveProgress() {
-    if (!book || !currentBookPath) return;
+    saveProgressTimer = null;
     if (layoutSettling) {
       pendingProgressSave = true;
       return;
     }
-    const nextProgress = progressSnapshot(
-      currentBookPath,
-      currentChapterIndex,
-      currentPage,
-      book.metadata.title,
-      book.metadata.author
-    );
-    if (progressMatches(lastSavedProgress, nextProgress)) return;
-    lastSavedProgress = nextProgress;
-    invoke("update_progress", {
-      filePath: currentBookPath,
-      chapterIndex: currentChapterIndex,
-      pageIndex: currentPage,
-      title: book.metadata.title,
-      author: book.metadata.author,
-    }).catch(() => {});
+    if (scrollMode) scheduleScrollSessionStateSave();
+    else void persistSessionState().catch(reportCheckpointError);
   }
 
   /** @param {number} [delay] */
@@ -687,32 +703,27 @@
   }
 
   async function persistSessionState() {
-    try {
-      if (saveProgressTimer !== null) clearTimeout(saveProgressTimer);
-      saveProgressTimer = null;
-      if (scrollSessionSaveTimer !== null) clearTimeout(scrollSessionSaveTimer);
-      scrollSessionSaveTimer = null;
-      pendingProgressSave = false;
-      const readerMode = /** @type {ReaderMode} */ (scrollMode ? "scroll" : "paginated");
-      await invoke("save_session_state", {
-        readerMode,
-        filePath: currentBookPath,
-        chapterIndex: book ? currentChapterIndex : null,
-        pageIndex: book ? currentPage : null,
-        scrollTop: scrollMode && readingArea ? readingArea.scrollTop : null,
-        title: book?.metadata.title ?? null,
-        author: book?.metadata.author ?? null,
-      });
-    } catch (_) {}
+    if (saveProgressTimer !== null) clearTimeout(saveProgressTimer);
+    saveProgressTimer = null;
+    if (scrollSessionSaveTimer !== null) clearTimeout(scrollSessionSaveTimer);
+    scrollSessionSaveTimer = null;
+    pendingProgressSave = false;
+    if (pendingLastPageChapterIndex !== null) {
+      await tick();
+      if (pendingLastPageChapterIndex !== null) recalcPages();
+    }
+    const checkpoint = captureCheckpoint();
+    if (checkpoint) await writeCheckpoint(checkpoint);
+    await writeQueue.drain();
   }
 
   /** @param {number} [delay] */
   function scheduleScrollSessionStateSave(delay = 1500) {
-    if (!scrollMode || !book || !currentBookPath) return;
+    if (!scrollMode || !book || !currentBookPath || isClosing) return;
     if (scrollSessionSaveTimer !== null) clearTimeout(scrollSessionSaveTimer);
     scrollSessionSaveTimer = setTimeout(() => {
       scrollSessionSaveTimer = null;
-      void persistSessionState();
+      void persistSessionState().catch(reportCheckpointError);
     }, delay);
   }
 
@@ -762,9 +773,29 @@
    */
   function savePref(key, value) {
     const normalized = String(value);
-    if (savedPreferences[key] != null && String(savedPreferences[key]) === normalized) return;
-    savedPreferences = { ...savedPreferences, [key]: value };
-    invoke("save_preference", { key, value: String(value) }).catch(() => {});
+    if (pendingPreferences.get(key) === normalized) return;
+    pendingPreferences.set(key, normalized);
+    void writePreference(key, normalized).catch(err => {
+      showErrorToast(errorMessage(err, "Could not save reading preferences."));
+    });
+  }
+
+  /** @param {string} key @param {string} value */
+  function writePreference(key, value) {
+    return writeQueue.enqueue(async () => {
+      if (pendingPreferences.get(key) !== value) return;
+      if (savedPreferences[key] == null || String(savedPreferences[key]) !== value) {
+        await invoke("save_preference", { key, value });
+        savedPreferences[key] = value;
+      }
+      if (pendingPreferences.get(key) === value) pendingPreferences.delete(key);
+    });
+  }
+
+  async function flushPreferenceWrites() {
+    await Promise.all(
+      Array.from(pendingPreferences, ([key, value]) => writePreference(key, value)),
+    );
   }
 
   function resetSearchPanel() {
@@ -822,6 +853,10 @@
 
   /** @param {KeyboardEvent} e */
   async function handleKeydown(e) {
+    if (isClosing || switchingSeq !== 0) {
+      e.preventDefault();
+      return;
+    }
     const key = e.key.toLowerCase();
     const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey;
     const hasShortcutModifier = mod || e.ctrlKey || e.metaKey || e.altKey;
@@ -953,8 +988,13 @@
     if (containerHeight === 0) return;
     const targetScrollTop = pendingScrollTopRestore ?? pageOffset;
     readingArea.scrollTop = targetScrollTop;
+    pendingScrollProjection = false;
     if (pendingScrollTopRestore !== null) {
+      const path = currentBookPath;
+      const chapter = currentChapterIndex;
       requestAnimationFrame(() => {
+        if (!scrollMode || currentBookPath !== path || currentChapterIndex !== chapter ||
+            pendingScrollTopRestore !== targetScrollTop) return;
         if (readingArea) readingArea.scrollTop = targetScrollTop;
         pendingScrollTopRestore = null;
       });
@@ -1008,22 +1048,18 @@
     const filePath = currentBookPath;
     const chapterIndex = currentChapterIndex;
     const pageIndex = currentPage;
-    const previousBookmarks = bookmarks;
-    const bookmarkExists = bookmarks.some(
-      b => b.chapter_index === chapterIndex && b.page_index === pageIndex
-    );
-    const nextBookmarks = bookmarkExists
-      ? bookmarks.filter(b => !(b.chapter_index === chapterIndex && b.page_index === pageIndex))
-      : [...bookmarks, { chapter_index: chapterIndex, page_index: pageIndex, label: null }];
-    bookmarks = nextBookmarks;
     try {
-      await invoke("toggle_bookmark", {
+      const added = /** @type {boolean} */ (await writeQueue.enqueue(() => invoke("toggle_bookmark", {
         filePath,
         chapterIndex,
         pageIndex,
-      });
+      })));
+      if (currentBookPath !== filePath) return;
+      const others = bookmarks.filter(b => !(b.chapter_index === chapterIndex && b.page_index === pageIndex));
+      bookmarks = added
+        ? [...others, { chapter_index: chapterIndex, page_index: pageIndex, label: null }]
+        : others;
     } catch (err) {
-      if (currentBookPath === filePath && bookmarks === nextBookmarks) bookmarks = previousBookmarks;
       showErrorToast(errorMessage(err, "Could not update the bookmark."));
     }
   }
@@ -1060,7 +1096,9 @@
     beginLayoutSettling(400);
     pendingScrollTopRestore = null;
     scrollMode = !scrollMode;
-    savePref("reader_mode", scrollMode ? "scroll" : "paginated");
+    pendingScrollProjection = scrollMode;
+    if (!book) savePref("reader_mode", scrollMode ? "scroll" : "paginated");
+    else void persistSessionState().catch(reportCheckpointError);
   }
 
   /** @param {number} d */
@@ -1421,20 +1459,19 @@
     const filePath = currentBookPath;
     const chapterIndex = currentChapterIndex;
     const id = crypto.randomUUID();
-    const previousQuotes = quotes;
-    const nextQuotes = [...quotes, { id, chapter_index: chapterIndex, text, note: null }];
     highlightCtxMenu = null;
-    quotes = nextQuotes;
     try {
-      await invoke("add_quote", {
+      await writeQueue.enqueue(() => invoke("add_quote", {
         filePath,
         chapterIndex,
         text,
         note: null,
         id,
-      });
+      }));
+      if (currentBookPath === filePath) {
+        quotes = [...quotes, { id, chapter_index: chapterIndex, text, note: null }];
+      }
     } catch (err) {
-      if (currentBookPath === filePath && quotes === nextQuotes) quotes = previousQuotes;
       showErrorToast(errorMessage(err, "Could not save the quote."));
     }
   }
@@ -1474,23 +1511,20 @@
       color,
       note: null,
     };
-    const previousHighlights = highlights;
-    const nextHighlights = [...highlights, highlight];
     selectionPopup = null;
     window.getSelection()?.removeAllRanges();
-    highlights = nextHighlights;
 
     try {
-      await invoke("add_highlight", {
+      await writeQueue.enqueue(() => invoke("add_highlight", {
         filePath,
         chapterIndex,
         startOffset: start,
         endOffset: end,
         color,
         note: null,
-      });
+      }));
+      if (currentBookPath === filePath) highlights = [...highlights, highlight];
     } catch (err) {
-      if (currentBookPath === filePath && highlights === nextHighlights) highlights = previousHighlights;
       showErrorToast(errorMessage(err, "Could not save the highlight."));
     }
   }
@@ -1513,23 +1547,20 @@
   async function removeHighlightAt(hl) {
     if (!currentBookPath) return;
     const filePath = currentBookPath;
-    const previousHighlights = highlights;
-    const nextHighlights = highlights.filter(h =>
-      !(h.chapter_index === hl.chapter_index &&
-        h.start_offset === hl.start_offset &&
-        h.end_offset === hl.end_offset)
-    );
-    unwrapHighlightMarks(hl);
-    highlights = nextHighlights;
+
     try {
-      await invoke("remove_highlight", {
+      await writeQueue.enqueue(() => invoke("remove_highlight", {
         filePath,
         chapterIndex: hl.chapter_index,
         startOffset: hl.start_offset,
         endOffset: hl.end_offset,
-      });
+      }));
+      if (currentBookPath === filePath) {
+        unwrapHighlightMarks(hl);
+        highlights = highlights.filter(h => !(h.chapter_index === hl.chapter_index &&
+          h.start_offset === hl.start_offset && h.end_offset === hl.end_offset));
+      }
     } catch (err) {
-      if (currentBookPath === filePath && highlights === nextHighlights) highlights = previousHighlights;
       showErrorToast(errorMessage(err, "Could not remove the highlight."));
     }
   }
@@ -1542,21 +1573,20 @@
     const chapterIndex = currentChapterIndex;
     const { text } = selectionPopup;
     const id = crypto.randomUUID();
-    const previousQuotes = quotes;
-    const nextQuotes = [...quotes, { id, chapter_index: chapterIndex, text, note: null }];
     selectionPopup = null;
     window.getSelection()?.removeAllRanges();
-    quotes = nextQuotes;
     try {
-      await invoke("add_quote", {
+      await writeQueue.enqueue(() => invoke("add_quote", {
         filePath,
         chapterIndex,
         text,
         note: null,
         id,
-      });
+      }));
+      if (currentBookPath === filePath) {
+        quotes = [...quotes, { id, chapter_index: chapterIndex, text, note: null }];
+      }
     } catch (err) {
-      if (currentBookPath === filePath && quotes === nextQuotes) quotes = previousQuotes;
       showErrorToast(errorMessage(err, "Could not save the quote."));
     }
   }
@@ -1572,21 +1602,22 @@
   async function deleteQuote(id) {
     if (!currentBookPath) return;
     const filePath = currentBookPath;
-    const previousQuotes = quotes;
-    const nextQuotes = quotes.filter(q => q.id !== id);
-    quotes = nextQuotes;
     try {
-      await invoke("remove_quote", { filePath, quoteId: id });
+      await writeQueue.enqueue(() => invoke("remove_quote", { filePath, quoteId: id }));
+      if (currentBookPath === filePath) quotes = quotes.filter(q => q.id !== id);
     } catch (err) {
-      if (currentBookPath === filePath && quotes === nextQuotes) quotes = previousQuotes;
       showErrorToast(errorMessage(err, "Could not remove the quote."));
     }
   }
 
   /** @param {HistoryEntry} entry */
   async function deleteHistoryEntry(entry) {
-    await invoke("delete_book_history", { filePath: entry.file_path }).catch(() => {});
-    historyEntries = historyEntries.filter(e => e.file_path !== entry.file_path);
+    try {
+      await writeQueue.enqueue(() => invoke("delete_book_history", { filePath: entry.file_path }));
+      historyEntries = historyEntries.filter(e => e.file_path !== entry.file_path);
+    } catch (err) {
+      showErrorToast(errorMessage(err, "Could not delete the history entry."));
+    }
   }
 
   // Focus search input when panel opens
@@ -1621,6 +1652,8 @@
   });
 
 </script>
+
+<div style="display: contents" inert={isClosing || switchingSeq !== 0}>
 
 <DragOverlay {isDragOver} {isDragBad} />
 
@@ -1734,3 +1767,5 @@
 {:else}
   <WelcomeView {isDragOver} {error} {isMac} />
 {/if}
+
+</div>

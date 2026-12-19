@@ -6,7 +6,6 @@ pub mod state;
 
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 use tauri::Manager;
@@ -15,21 +14,13 @@ fn probe_writable_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path)
         .map_err(|err| format!("failed to create data directory {}: {err}", path.display()))?;
 
-    let probe_path = path.join(".easy-read-write-probe");
-    {
-        let mut probe_file = fs::File::create(&probe_path).map_err(|err| {
+    let probe_path =
+        state::write_unique(path, ".easy-read-write-probe", b"probe").map_err(|err| {
             format!(
-                "failed to create data directory probe {}: {err}",
-                probe_path.display()
+                "failed to write data directory probe in {}: {err}",
+                path.display()
             )
         })?;
-        probe_file
-            .write_all(b"probe")
-            .map_err(|err| format!("failed to write data directory probe: {err}"))?;
-        probe_file
-            .sync_all()
-            .map_err(|err| format!("failed to sync data directory probe: {err}"))?;
-    }
     fs::remove_file(&probe_path).map_err(|err| {
         format!(
             "failed to remove data directory probe {}: {err}",
@@ -71,6 +62,16 @@ fn exe_adjacent_data_dir() -> Option<PathBuf> {
 
 fn resolve_data_dir(app: &tauri::AppHandle) -> PathBuf {
     if let Some(data_dir) = exe_adjacent_data_dir() {
+        // Do not silently substitute another profile when an existing portable
+        // state file is on a read-only or temporarily inaccessible drive.
+        if !matches!(fs::symlink_metadata(data_dir.join("state.json")), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+        {
+            eprintln!(
+                "Using existing portable data directory: {}",
+                data_dir.display()
+            );
+            return data_dir;
+        }
         match probe_writable_dir(&data_dir) {
             Ok(()) => {
                 eprintln!("Using data directory: {}", data_dir.display());
@@ -110,11 +111,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = resolve_data_dir(app.handle());
-            let loaded_state = state::load_state(&data_dir);
-            app.manage(std::sync::Mutex::new(loaded_state.state));
-            app.manage(loaded_state.state_recovered);
+            app.manage(state::StateStore::load(data_dir));
             app.manage(std::sync::Mutex::new(state::BookIndex::default()));
-            app.manage(data_dir);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -122,6 +120,7 @@ pub fn run() {
             commands::book::open_book,
             commands::preferences::get_state,
             commands::progress::update_progress,
+            commands::progress::get_book_record,
             commands::progress::save_session_state,
             commands::annotations::toggle_bookmark,
             commands::annotations::get_bookmarks,

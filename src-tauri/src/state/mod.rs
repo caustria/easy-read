@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex, MutexGuard, PoisonError,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // In-memory search index for the currently loaded book (not persisted)
@@ -48,9 +52,11 @@ pub struct AppState {
     pub preferences: UserPreferences,
 }
 
-pub struct LoadedState {
-    pub state: AppState,
+pub struct StateStore {
+    state: Mutex<AppState>,
+    data_dir: PathBuf,
     pub state_recovered: bool,
+    pub writes_blocked: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -125,74 +131,107 @@ pub struct UserPreferences {
     pub reader_mode: Option<String>,
 }
 
-fn unix_timestamp() -> u64 {
-    SystemTime::now()
+impl StateStore {
+    pub fn load(data_dir: PathBuf) -> Self {
+        let path = data_dir.join("state.json");
+        let (state, state_recovered, writes_blocked) = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(state) => (state, false, false),
+                Err(err) => match write_unique(&data_dir, "state.json.corrupt", &bytes) {
+                    Ok(backup) => {
+                        eprintln!("Backed up corrupt state to {}: {err}", backup.display());
+                        (AppState::default(), true, false)
+                    }
+                    Err(backup_err) => {
+                        eprintln!(
+                            "Cannot back up corrupt state {}; writes disabled: {backup_err}",
+                            path.display()
+                        );
+                        (AppState::default(), false, true)
+                    }
+                },
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // A broken symlink is not a first run; preserve the existing entry.
+                match fs::symlink_metadata(&path) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        (AppState::default(), false, false)
+                    }
+                    _ => (AppState::default(), false, true),
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "Cannot read state {}; writes disabled: {err}",
+                    path.display()
+                );
+                (AppState::default(), false, true)
+            }
+        };
+        Self {
+            state: Mutex::new(state),
+            data_dir,
+            state_recovered,
+            writes_blocked,
+        }
+    }
+
+    pub fn read(&self) -> MutexGuard<'_, AppState> {
+        recover_lock(&self.state)
+    }
+
+    /// Publish a mutation to memory only after the on-disk replacement succeeds.
+    /// Keeping both operations under the same lock ensures later writers cannot
+    /// overtake earlier writes or inherit a change that never reached disk.
+    pub fn update<T>(
+        &self,
+        change: impl FnOnce(&mut AppState) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        let mut current = self.read();
+        let mut staged = current.clone();
+        let (result, changed) = change(&mut staged)?;
+        if changed {
+            if self.writes_blocked {
+                return Err("Saved state could not be opened or backed up. Easy Read is protecting the original file; fix its access and restart to enable saving.".into());
+            }
+            save_state(&self.data_dir, &staged)?;
+            *current = staged;
+        }
+        Ok(result)
+    }
+}
+
+fn open_private_new(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+pub(crate) fn write_unique(dir: &Path, prefix: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
-}
-
-fn corrupt_state_path(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state.json");
-    let timestamp = unix_timestamp();
-    let first = path.with_file_name(format!("{file_name}.corrupt-{timestamp}"));
-    if !first.exists() {
-        return first;
-    }
-
-    for suffix in 1..1000 {
-        let candidate = path.with_file_name(format!("{file_name}.corrupt-{timestamp}-{suffix}"));
-        if !candidate.exists() {
-            return candidate;
+        .as_millis();
+    loop {
+        let count = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{prefix}-{stamp}-{}-{count}", std::process::id()));
+        let mut file = match open_private_new(&path) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            other => other?,
+        };
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = result {
+            let _ = fs::remove_file(&path);
+            return Err(err);
         }
-    }
-
-    path.with_file_name(format!(
-        "{file_name}.corrupt-{timestamp}-{}",
-        std::process::id()
-    ))
-}
-
-pub fn load_state(app_data_dir: &Path) -> LoadedState {
-    let path = app_data_dir.join("state.json");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => match serde_json::from_str(&content) {
-            Ok(state) => LoadedState {
-                state,
-                state_recovered: false,
-            },
-            Err(err) => {
-                let corrupt_path = corrupt_state_path(&path);
-                match std::fs::rename(&path, &corrupt_path) {
-                    Ok(()) => eprintln!(
-                        "Recovered from corrupt state file {}; moved it to {}: {err}",
-                        path.display(),
-                        corrupt_path.display()
-                    ),
-                    Err(rename_err) => eprintln!(
-                        "State file {} is corrupt and could not be moved to {}: {err}; rename failed: {rename_err}",
-                        path.display(),
-                        corrupt_path.display()
-                    ),
-                }
-                LoadedState {
-                    state: AppState::default(),
-                    state_recovered: true,
-                }
-            }
-        },
-        Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("Failed to read state file {}: {err}", path.display());
-            }
-            LoadedState {
-                state: AppState::default(),
-                state_recovered: false,
-            }
-        }
+        return Ok(path);
     }
 }
 
@@ -230,10 +269,10 @@ fn replace_state_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
     std::fs::rename(temp_path, path)
 }
 
-pub fn save_state(app_data_dir: &Path, state: &AppState) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(state)
+fn save_state(app_data_dir: &Path, state: &AppState) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(state)
         .map_err(|err| format!("failed to serialize state: {err}"))?;
-    std::fs::create_dir_all(app_data_dir).map_err(|err| {
+    fs::create_dir_all(app_data_dir).map_err(|err| {
         format!(
             "failed to create data directory {}: {err}",
             app_data_dir.display()
@@ -241,39 +280,161 @@ pub fn save_state(app_data_dir: &Path, state: &AppState) -> Result<(), String> {
     })?;
 
     let path = app_data_dir.join("state.json");
-    if let Ok(existing_json) = std::fs::read_to_string(&path) {
-        if existing_json == json {
-            return Ok(());
+    let temp_path = write_unique(app_data_dir, "state.json.tmp", &json).map_err(|err| {
+        format!(
+            "failed to write temporary reading state in {}: {err}",
+            app_data_dir.display()
+        )
+    })?;
+    if let Err(err) = replace_state_file(&temp_path, &path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to replace state file {}: {err}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "easy-read-state-test-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
         }
     }
 
-    let temp_path = app_data_dir.join(format!("state.json.tmp-{}", std::process::id()));
-    {
-        let mut file = std::fs::File::create(&temp_path).map_err(|err| {
-            format!(
-                "failed to create temp state file {}: {err}",
-                temp_path.display()
-            )
-        })?;
-        file.write_all(json.as_bytes()).map_err(|err| {
-            format!(
-                "failed to write temp state file {}: {err}",
-                temp_path.display()
-            )
-        })?;
-        file.sync_all().map_err(|err| {
-            format!(
-                "failed to sync temp state file {}: {err}",
-                temp_path.display()
-            )
-        })?;
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            for entry in fs::read_dir(&self.0).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
     }
 
-    replace_state_file(&temp_path, &path).map_err(|err| {
-        format!(
-            "failed to replace state file {} with {}: {err}",
-            path.display(),
-            temp_path.display()
-        )
-    })
+    fn toggle(store: &StateStore) -> Result<bool, String> {
+        store.update(|state| {
+            let record = state
+                .books
+                .entry("same-book.txt".into())
+                .or_insert_with(|| default_book_record("Test title".into(), "Test author".into()));
+            let added = if record.bookmarks.is_empty() {
+                record.bookmarks.push(Bookmark {
+                    chapter_index: 2,
+                    page_index: 4,
+                    label: None,
+                });
+                true
+            } else {
+                record.bookmarks.clear();
+                false
+            };
+            Ok((added, true))
+        })
+    }
+
+    #[test]
+    fn failed_replace_does_not_publish_or_leave_a_temp_and_retry_toggles_once() {
+        let dir = TestDir::new();
+        let store = StateStore::load(dir.0.clone());
+        let path = dir.0.join("state.json");
+        fs::create_dir(&path).unwrap();
+        assert!(toggle(&store).is_err());
+        assert!(store.read().books.is_empty());
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+
+        fs::remove_dir(&path).unwrap();
+        assert!(toggle(&store).unwrap());
+        let disk = StateStore::load(dir.0.clone());
+        assert_eq!(
+            disk.read().books["same-book.txt"].bookmarks[0].page_index,
+            4
+        );
+    }
+
+    #[test]
+    fn startup_does_not_replace_an_unreadable_original() {
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        fs::create_dir(&path).unwrap();
+        let store = StateStore::load(dir.0.clone());
+        assert!(store.writes_blocked);
+        assert!(!store.state_recovered);
+        assert!(toggle(&store).is_err());
+        assert!(store.read().books.is_empty());
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn corrupt_non_utf8_state_is_backed_up_byte_exact_before_replacement() {
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        let original = b"{\xff\x00incomplete";
+        fs::write(&path, original).unwrap();
+        let store = StateStore::load(dir.0.clone());
+        assert!(store.state_recovered);
+        assert!(!store.writes_blocked);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(toggle(&store).unwrap());
+
+        let backup = fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.corrupt-")
+            })
+            .unwrap();
+        assert_eq!(fs::read(backup.path()).unwrap(), original);
+        assert!(!StateStore::load(dir.0.clone()).state_recovered);
+    }
+
+    #[test]
+    fn no_op_does_not_create_state_file() {
+        let dir = TestDir::new();
+        let store = StateStore::load(dir.0.clone());
+        store.update(|_| Ok(((), false))).unwrap();
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn older_file_without_scroll_or_quotes_remains_readable() {
+        let dir = TestDir::new();
+        fs::write(
+            dir.0.join("state.json"),
+            r#"{"last_opened":"same-book.txt","books":{"same-book.txt":{"title":"Older","author":"","last_chapter":3,"last_page":2,"bookmarks":[],"highlights":[]}},"preferences":{"theme":"sepia"}}"#,
+        ).unwrap();
+        let store = StateStore::load(dir.0.clone());
+        assert!(!store.state_recovered);
+        let state = store.read();
+        let old = &state.books["same-book.txt"];
+        assert_eq!(old.last_chapter, 3);
+        assert_eq!(old.last_scroll_top, 0.0);
+        assert!(old.quotes.is_empty());
+    }
 }

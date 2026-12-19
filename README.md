@@ -116,7 +116,7 @@ Fallback storage uses the platform app data directory for Easy Read:
 <OS app data directory>/state.json
 ```
 
-If `state.json` is malformed on launch, Easy Read starts with a fresh state file, keeps the bad file beside it as `state.json.corrupt-<timestamp>`, and shows a recovery warning.
+If `state.json` is malformed on launch, Easy Read first saves a byte-for-byte backup beside it as `state.json.corrupt-*` and shows a recovery warning. If the file cannot be read or backed up, reading still works but Easy Read protects the original and disables saving until the next launch. If a save fails while closing, choose whether to stay open to retry or close without the unsaved changes.
 
 Example state shape:
 

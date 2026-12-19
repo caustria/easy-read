@@ -1,10 +1,8 @@
-use std::sync::Mutex;
+use crate::state::StateStore;
 
 #[tauri::command]
-pub fn get_book_history(
-    state: tauri::State<Mutex<crate::state::AppState>>,
-) -> Vec<crate::state::BookHistoryEntry> {
-    let s = crate::state::recover_lock(state.inner());
+pub fn get_book_history(state: tauri::State<StateStore>) -> Vec<crate::state::BookHistoryEntry> {
+    let s = state.read();
     let mut entries: Vec<crate::state::BookHistoryEntry> = s
         .books
         .iter()
@@ -23,21 +21,20 @@ pub fn get_book_history(
 }
 
 #[tauri::command]
-pub fn delete_book_history(
-    state: tauri::State<Mutex<crate::state::AppState>>,
-    data_dir: tauri::State<std::path::PathBuf>,
+pub async fn delete_book_history(
+    state: tauri::State<StateStore>,
     file_path: String,
 ) -> Result<(), String> {
-    let mut s = crate::state::recover_lock(state.inner());
-    let removed = s.books.remove(&file_path).is_some();
-    let mut changed = removed;
-    if s.last_opened.as_deref() == Some(&file_path) {
-        s.last_opened = None;
-        changed = true;
-    }
-    if !changed {
-        return Ok(());
-    }
-    let data_dir = data_dir.inner().clone();
-    crate::state::save_state(&data_dir, &s)
+    state.update(|s| {
+        let removed = s.books.remove(&file_path).is_some();
+        let mut changed = removed;
+        if s.last_opened.as_deref() == Some(&file_path) {
+            s.last_opened = None;
+            changed = true;
+        }
+        if !changed {
+            return Ok(((), false));
+        }
+        Ok(((), true))
+    })
 }
