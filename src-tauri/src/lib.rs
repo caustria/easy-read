@@ -127,6 +127,7 @@ pub fn run() {
             commands::preferences::save_preference,
             commands::preferences::clear_last_opened,
             commands::search::search_book,
+            commands::search::confirm_visible_book,
             commands::annotations::add_highlight,
             commands::annotations::remove_highlight,
             commands::annotations::get_highlights,

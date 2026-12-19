@@ -628,6 +628,10 @@
       bookmarks = record?.bookmarks ?? [];
       highlights = record?.highlights ?? [];
       quotes = record?.quotes ?? [];
+      // Release the previous search index only after this book is visible.
+      void invoke("confirm_visible_book", { requestId: seq }).catch(() => {
+        // The next open also acknowledges the currently visible request.
+      });
 
       // A book can still be read if storage fails. Keep its state eligible for
       // retry rather than treating a failed first save as a book-open failure.
