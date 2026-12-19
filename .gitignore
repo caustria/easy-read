@@ -1,1 +1,21 @@
+# Build and test outputs
+/node_modules/
+/.svelte-kit/
+/build/
+/dist/
+/release-artifacts/
+/test-results/
 
+# Portable reader state and private book collections
+/data/
+/releases/**/data/
+/books/
+/notes/
+state.json
+state.json.*
+*.[eE][pP][uU][bB]
+
+# Local environment configuration
+.env
+.env.*
+!.env.example

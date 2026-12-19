@@ -154,44 +154,32 @@ No database. No cloud sync. No telemetry. Just a file you can read in a text edi
 
 ## Downloads
 
-Prebuilt installers and portable executables are published on the [GitHub Releases page](https://github.com/klokkish/ereader/releases).
+There is no GitHub Releases download for the current code. The Windows 0.1.0 files in the repository are legacy builds. Build from source below for the current code.
 
 ## Building from Source
 
-**Prerequisites:** Rust, Node.js v20+, and npm. On Windows, install the Rust MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload. The Tauri CLI is installed as a project dev dependency and is run through npm/npx.
+**Prerequisites:** Rust, Node.js v20+, npm, and your OS's [Tauri build prerequisites](https://v2.tauri.app/start/prerequisites/). On Windows, use the Rust MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload.
 
 ```bash
-npm install
+npm ci
 
 # Development
 npm run tauri dev
 
-# Production build - outputs to releases/<platform>/
+# Production build and local staging (does not publish)
 npm run release
 ```
 
-`npm run release` wipes any prior Tauri bundle, sets `NO_STRIP=1`, runs `npx tauri build`, and stages installers plus portable executables into a top-level `releases/<platform>/` folder:
+The release command uses the installed Tauri CLI and clears the generated Tauri bundle before building. It stages a complete, version-matched set in a new ignored folder under `release-artifacts/<platform>/`. Earlier staged builds and the tracked 0.1.0 downloads are not replaced.
 
-```text
-releases/
-|-- windows/
-|   |-- installers/
-|   `-- portable/
-|-- linux/
-|   |-- installers/
-|   `-- portable/
-`-- macos/
-    `-- installers/
-```
+| Build host | Staged files |
+| --- | --- |
+| Windows x64 | MSI, NSIS setup EXE, portable EXE |
+| Linux x64 | DEB, RPM, portable AppImage |
+| macOS Intel or Apple Silicon | DMG for the build host's architecture |
 
-On Windows, the raw built executable is created at:
+On Windows, the raw executable is `src-tauri/target/release/easy-read.exe`. The staged portable copy is named `easy-read_<version>_x64.exe` under the run's `portable/` folder.
 
-```text
-src-tauri/target/release/easy-read.exe
-```
+Do not publish a portable app's `data/` folder or `state.json`, which may contain book paths, highlights, and quotes. Share only the staged program files.
 
-The staged portable copy is named with the app name and package version:
-
-```text
-releases/windows/portable/easy-read_<version>_x64.exe
-```
+To test release staging without compiling or publishing: `node --test scripts/release.test.mjs`.
