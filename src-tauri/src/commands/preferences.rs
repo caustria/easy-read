@@ -9,7 +9,7 @@ pub struct GetStateResponse {
 }
 
 #[tauri::command]
-pub fn get_state(state: tauri::State<StateStore>) -> GetStateResponse {
+pub fn get_state(state: tauri::State<'_, StateStore>) -> GetStateResponse {
     GetStateResponse {
         state: state.read().clone(),
         state_recovered: state.state_recovered,
@@ -19,7 +19,7 @@ pub fn get_state(state: tauri::State<StateStore>) -> GetStateResponse {
 
 #[tauri::command]
 pub async fn save_preference(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     key: String,
     value: String,
 ) -> Result<(), String> {
@@ -98,7 +98,7 @@ pub async fn save_preference(
 }
 
 #[tauri::command]
-pub async fn clear_last_opened(state: tauri::State<StateStore>) -> Result<(), String> {
+pub async fn clear_last_opened(state: tauri::State<'_, StateStore>) -> Result<(), String> {
     state.update(|s| {
         if s.last_opened.is_none() {
             return Ok(((), false));

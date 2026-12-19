@@ -2,7 +2,7 @@ use crate::state::StateStore;
 
 #[tauri::command]
 pub async fn update_progress(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
     chapter_index: usize,
     page_index: usize,
@@ -35,7 +35,7 @@ pub async fn update_progress(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn save_session_state(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     reader_mode: String,
     file_path: Option<String>,
     chapter_index: Option<usize>,
@@ -97,7 +97,7 @@ pub async fn save_session_state(
 
 #[tauri::command]
 pub fn get_book_record(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
 ) -> Option<crate::state::BookRecord> {
     state.read().books.get(&file_path).cloned()

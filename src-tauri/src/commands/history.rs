@@ -1,7 +1,7 @@
 use crate::state::StateStore;
 
 #[tauri::command]
-pub fn get_book_history(state: tauri::State<StateStore>) -> Vec<crate::state::BookHistoryEntry> {
+pub fn get_book_history(state: tauri::State<'_, StateStore>) -> Vec<crate::state::BookHistoryEntry> {
     let s = state.read();
     let mut entries: Vec<crate::state::BookHistoryEntry> = s
         .books
@@ -22,7 +22,7 @@ pub fn get_book_history(state: tauri::State<StateStore>) -> Vec<crate::state::Bo
 
 #[tauri::command]
 pub async fn delete_book_history(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
 ) -> Result<(), String> {
     state.update(|s| {

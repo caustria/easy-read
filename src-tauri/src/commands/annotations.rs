@@ -2,7 +2,7 @@ use crate::state::StateStore;
 
 #[tauri::command]
 pub async fn toggle_bookmark(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
     chapter_index: usize,
     page_index: usize,
@@ -33,7 +33,7 @@ pub async fn toggle_bookmark(
 
 #[tauri::command]
 pub fn get_bookmarks(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
 ) -> Vec<crate::state::Bookmark> {
     let s = state.read();
@@ -46,7 +46,7 @@ pub fn get_bookmarks(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn add_highlight(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
     chapter_index: usize,
     start_offset: usize,
@@ -71,7 +71,7 @@ pub async fn add_highlight(
 
 #[tauri::command]
 pub async fn remove_highlight(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
     chapter_index: usize,
     start_offset: usize,
@@ -96,7 +96,7 @@ pub async fn remove_highlight(
 
 #[tauri::command]
 pub fn get_highlights(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
 ) -> Vec<crate::state::Highlight> {
     let s = state.read();
@@ -108,7 +108,7 @@ pub fn get_highlights(
 
 #[tauri::command]
 pub async fn add_quote(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
     chapter_index: usize,
     text: String,
@@ -131,7 +131,7 @@ pub async fn add_quote(
 
 #[tauri::command]
 pub async fn remove_quote(
-    state: tauri::State<StateStore>,
+    state: tauri::State<'_, StateStore>,
     file_path: String,
     quote_id: String,
 ) -> Result<(), String> {
@@ -149,7 +149,7 @@ pub async fn remove_quote(
 }
 
 #[tauri::command]
-pub fn get_quotes(state: tauri::State<StateStore>, file_path: String) -> Vec<crate::state::Quote> {
+pub fn get_quotes(state: tauri::State<'_, StateStore>, file_path: String) -> Vec<crate::state::Quote> {
     let s = state.read();
     s.books
         .get(&file_path)
